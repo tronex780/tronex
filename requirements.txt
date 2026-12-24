@@ -1,8 +1,9 @@
-pytelegrambotapi>=4.14.0
-requests
-segno
-phonenumbers
-pycountry
-beautifulsoup4
-openpyxl
-xlrd
+flask>=3.0.0
+pyTelegramBotAPI>=4.14.0
+requests>=2.31.0
+urllib3>=2.0.0
+gunicorn>=21.2.0
+werkzeug>=3.0.0
+certifi>=2024.2.2
+charset-normalizer>=3.3.0
+idna>=3.6
