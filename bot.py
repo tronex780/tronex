@@ -1,10 +1,9 @@
 import os
 import re
-import json
 import time
 import threading
 import logging
-from typing import Optional
+from typing import Optional, Tuple, List
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -12,611 +11,407 @@ from flask import Flask, request, jsonify, Response
 import telebot
 from telebot import types
 
-logging.basicConfig(level=logging.WARNING)
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
-# =========================================================
-# একবারে সব কনফিগ এখানে (চাইলে ENV Variable থেকেও নেবে)
-# =========================================================
-TELEGRAM_BOT_TOKEN = os.environ.get(
+BOT_TOKEN = os.environ.get(
     "TELEGRAM_BOT_TOKEN",
-    "9249529212:AAGvubFY61S-ePYd8uMr1zDLntVhmRfLrpo",
+    "8724403886:AAH5xxC2n3SVG2GvwAXYKzDLcCELsAuoE18",
 ).strip()
 
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "8523774444"))
+def _parse_admin_ids() -> set:
+    raw = os.environ.get("ADMIN_IDS") or os.environ.get("ADMIN_ID") or "8523774444"
+    ids = set()
+    for part in str(raw).split(","):
+        p = re.sub(r"[^\d]", "", part.strip())
+        if p:
+            ids.add(int(p))
+    return ids or {8523774444}
 
+ADMIN_IDS = _parse_admin_ids()
 WEBAPP_URL = os.environ.get(
-    "WEBAPP_URL",
-    "",  # Railway/HTTPS লিংক পেলে এখানে বসান, যেমন: "https://your-app.up.railway.app"
-).strip()
+    "WEBAPP_URL", "https://tronex-production.up.railway.app"
+).strip().rstrip("/")
+PORT = int(os.environ.get("PORT", "8080"))
 
 SMS_API_URL = os.environ.get(
-    "SMS_API_URL",
-    "http://169.58.233.167/api/v1/sms",
+    "SMS_API_URL", "http://169.58.233.167/api/v1/sms"
 ).strip()
-
 SMS_API_KEY = os.environ.get(
-    "SMS_API_KEY",
-    "pmg_b0b71d33b71076ecb3582e1c8b5bf400f505db6b1c699fd9",
+    "SMS_API_KEY", "pmg_b0b71d33b71076ecb3582e1c8b5bf400f505db6b1c699fd9"
 ).strip()
 
-PORT = int(os.environ.get("PORT", "8080"))
-DATA_FILE = "zenex_data.json"
+ACTIVE_WINDOW_SEC = 20 * 60
 COUNT = 4
 
 app = Flask(__name__)
-bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode="HTML", num_threads=16)
-
-_file_lock = threading.Lock()
-_store_lock = threading.Lock()
-_assigned_store = {}
-_otp_inbox = []
-_live_traffic = []
-_seen_otp_keys = set()
-
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=24)
 
 def _make_session() -> requests.Session:
     s = requests.Session()
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=Retry(total=0))
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=40, max_retries=Retry(total=0))
     s.mount("http://", adapter)
     s.mount("https://", adapter)
     return s
 
-
 _session = _make_session()
+_state_lock = threading.Lock()
 
 RAW_COUNTRY_PREFIXES = {
+    "225": ("🇨🇮", "Côte d'Ivoire"),
     "880": ("🇧🇩", "Bangladesh"),
-    "852": ("🇭🇰", "Hong Kong"),
+    "964": ("🇮🇶", "Iraq"),
     "91": ("🇮🇳", "India"),
     "92": ("🇵🇰", "Pakistan"),
+    "20": ("🇪🇬", "Egypt"),
+    "234": ("🇳🇬", "Nigeria"),
+    "254": ("🇰🇪", "Kenya"),
     "62": ("🇮🇩", "Indonesia"),
     "84": ("🇻🇳", "Vietnam"),
-    "44": ("🇬🇧", "United Kingdom"),
+    "66": ("🇹🇭", "Thailand"),
     "1": ("🇺🇸", "USA / Canada"),
     "7": ("🇷🇺", "Russia / Kazakhstan"),
+    "44": ("🇬🇧", "United Kingdom"),
 }
-SORTED_CODES = sorted(RAW_COUNTRY_PREFIXES.items(), key=lambda x: len(x[0]), reverse=True)
-
+SORTED_PREFIXES = sorted(RAW_COUNTRY_PREFIXES.items(), key=lambda x: len(x[0]), reverse=True)
 
 def clean_num(n) -> str:
     return re.sub(r"[^\d]", "", str(n or ""))
 
-
-def fmt_disp(c: str) -> str:
-    return f"+{c}" if c else ""
-
-
-def detect_country(c: str):
-    d = clean_num(c)
-    for p, (flag, name) in SORTED_CODES:
-        if d.startswith(p):
-            return flag, name
+def detect_country(num: str) -> Tuple[str, str]:
+    c = clean_num(num)
+    for prefix, (flag, cname) in SORTED_PREFIXES:
+        if c.startswith(prefix):
+            return flag, cname
     return "🌐", "International"
-
-
-def mask_num(c: str) -> str:
-    d = clean_num(c)
-    if len(d) >= 8:
-        return f"+{d[:4]} xxx {d[-4:]}"
-    return f"+{d}" if d else ""
-
 
 def extract_otp(txt) -> str:
     s = str(txt or "").strip()
+    if not s:
+        return ""
     m = re.search(r"\b(\d{3}[- ]\d{3})\b", s)
     if m:
         return m.group(1).replace(" ", "-")
     m2 = re.search(r"\b(\d{4,8})\b", s)
     return m2.group(1) if m2 else ""
 
+def is_admin_id(uid) -> bool:
+    try:
+        return int(uid) in ADMIN_IDS
+    except Exception:
+        return False
 
-def load_data() -> dict:
-    with _file_lock:
-        if not os.path.exists(DATA_FILE):
-            return {"stock": {"WhatsApp": [], "Telegram": []}, "groups": []}
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            d.setdefault("stock", {})
-            d.setdefault("groups", [])
-            return d
-        except Exception:
-            return {"stock": {"WhatsApp": [], "Telegram": []}, "groups": []}
+# Runtime pool (panel feed থেকে আসা নম্বর—কোনো ম্যানুয়াল নম্বর অ্যাড নেই)
+_panel_pool: List[dict] = []       # [{num, service, country, ts}]
+_assigned_numbers: dict = {}      # num -> {user_id, service, country, otp, updated_at}
+_recent_events: list = []         # [{ts, service, country, num, otp, uniq}]
+_user_inbox: dict = {}            # uid -> [{num, service, country, otp, prefix, ts}]
+_seen_keys = set()
 
-
-def save_data(d: dict):
-    with _file_lock:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, DATA_FILE)
-
-
-def valid_nums(lst) -> list:
-    if not isinstance(lst, list):
+def _fetch_sms_feed() -> list:
+    try:
+        r = _session.get(SMS_API_URL, params={"limit": 50, "api_key": SMS_API_KEY}, timeout=4)
+        if r.status_code != 200:
+            return []
+        j = r.json()
+        for k in ("data", "sms", "messages", "results", "items", "list"):
+            if isinstance(j.get(k), list):
+                return [x for x in j[k] if isinstance(x, dict)]
         return []
-    return [c for c in (clean_num(x) for x in lst) if 7 <= len(c) <= 15]
-
-
-def pop_numbers(service: str, count: int, country: str = "", prefix: str = "", exclude=None):
-    excl = set(exclude or [])
-    d = load_data()
-    stock = d.get("stock", {})
-    raw = valid_nums(stock.get(service, []))
-    picked, remain = [], []
-    for c in raw:
-        _, cname = detect_country(c)
-        ok_c = (not country or country == "__ALL__" or cname == country)
-        ok_p = (not prefix or prefix == "__ALL__" or c.startswith(prefix))
-        if ok_c and ok_p and c not in excl and len(picked) < count:
-            picked.append(c)
-            excl.add(c)
-        else:
-            remain.append(c)
-    if remain:
-        stock[service] = remain
-    else:
-        stock.pop(service, None)
-    d["stock"] = stock
-    save_data(d)
-    return picked
-
-
-def push_numbers(service: str, nums: list):
-    if not nums:
-        return
-    d = load_data()
-    stock = d.get("stock", {})
-    cur = valid_nums(stock.get(service, []))
-    seen = set(cur)
-    for n in nums:
-        c = clean_num(n)
-        if 7 <= len(c) <= 15 and c not in seen:
-            cur.append(c)
-            seen.add(c)
-    stock[service] = cur
-    d["stock"] = stock
-    save_data(d)
-
-
-def _extract_rows(resp_json):
-    if not isinstance(resp_json, dict):
+    except Exception:
         return []
-    for k in ("data", "sms", "messages", "results", "items", "list"):
-        v = resp_json.get(k)
-        if isinstance(v, list):
-            return [r for r in v if isinstance(r, dict)]
-    return []
 
-
-def poller_loop():
+def _otp_poller_loop():
     while True:
         time.sleep(2.0)
-        try:
-            if not SMS_API_URL:
-                continue
-            r = _session.get(SMS_API_URL, params={"limit": 15, "api_key": SMS_API_KEY}, timeout=4)
-            if r.status_code != 200:
-                continue
-            rows = _extract_rows(r.json())
-            with _store_lock:
-                active_map = {}
-                for uid, st in _assigned_store.items():
-                    for it in st.get("items", []):
-                        active_map[it["clean"]] = (uid, st["service"])
-                for row in rows:
-                    num = clean_num(row.get("number") or row.get("phone") or row.get("to") or row.get("msisdn"))
-                    otp = extract_otp(row.get("otp") or row.get("code") or row.get("message") or row.get("sms") or "")
-                    if not num or not otp:
-                        continue
-                    key = f"{num}:{otp}:{row.get('id') or ''}"
-                    if key in _seen_otp_keys:
-                        continue
-                    if num in active_map:
-                        _seen_otp_keys.add(key)
-                        uid, svc = active_map[num]
-                        flag, cname = detect_country(num)
-                        entry = {
-                            "uid": uid,
-                            "service": svc,
-                            "country": cname,
-                            "flag": flag,
-                            "number": num,
-                            "disp": fmt_disp(num),
-                            "masked": mask_num(num),
-                            "otp": otp,
-                            "ts": int(time.time()),
-                        }
-                        _otp_inbox.insert(0, entry)
-                        del _otp_inbox[100:]
-                        _live_traffic.insert(0, {
-                            "service": svc,
-                            "flag": flag,
-                            "country": cname,
-                            "masked": mask_num(num),
-                            "ts": int(time.time()),
-                        })
-                        del _live_traffic[50:]
-                        for it in _assigned_store[uid]["items"]:
-                            if it["clean"] == num:
-                                it["otp"] = otp
-        except Exception:
-            pass
-
-
-@app.get("/health")
-def health():
-    return jsonify({"ok": True})
-
-
-@app.get("/api/catalog")
-def api_catalog():
-    d = load_data()
-    stock = d.get("stock", {})
-    services = []
-    for svc, raw in stock.items():
-        nums = valid_nums(raw)
-        if not nums:
+        rows = _fetch_sms_feed()
+        if not rows:
             continue
-        cmap = {}
-        for c in nums:
-            flag, cname = detect_country(c)
-            cmap.setdefault(cname, {"name": cname, "flag": flag, "count": 0, "prefixes": {}})
-            cmap[cname]["count"] += 1
-            p = c[:5]
-            cmap[cname]["prefixes"][p] = cmap[cname]["prefixes"].get(p, 0) + 1
-        countries = []
-        for cname, info in sorted(cmap.items(), key=lambda x: -x[1]["count"]):
-            prefs = [{"prefix": k, "count": v} for k, v in sorted(info["prefixes"].items(), key=lambda x: -x[1])[:10]]
-            countries.append({"name": cname, "flag": info["flag"], "count": info["count"], "prefixes": prefs})
-        services.append({"name": svc, "count": len(nums), "countries": countries})
-    return jsonify({"ok": True, "services": services})
+        now = time.time()
+        for row in rows:
+            raw_num = row.get("number") or row.get("phone") or row.get("to") or row.get("msisdn") or ""
+            c_num = clean_num(raw_num)
+            if not (7 <= len(c_num) <= 15):
+                continue
+            raw_txt = row.get("otp") or row.get("code") or row.get("message") or row.get("sms") or ""
+            otp = extract_otp(raw_txt)
+            svc = str(row.get("service") or row.get("app") or "WhatsApp").strip() or "WhatsApp"
+            _, cname = detect_country(c_num)
+            uniq = str(row.get("id") or f"{c_num}:{otp}:{row.get('created_at') or ''}")
 
+            with _state_lock:
+                if uniq in _seen_keys:
+                    continue
+                _seen_keys.add(uniq)
+                if len(_seen_keys) > 5000:
+                    _seen_keys.clear()
 
-@app.post("/api/assign")
-def api_assign():
-    body = request.get_json(force=True, silent=True) or {}
-    uid = str(body.get("uid") or "guest")
-    svc = str(body.get("service") or "").strip()
-    country = str(body.get("country") or "__ALL__").strip()
-    prefix = str(body.get("prefix") or "__ALL__").strip()
-    mode = str(body.get("mode") or "get").strip()
+                if c_num not in _assigned_numbers and all(p["num"] != c_num for p in _panel_pool):
+                    _panel_pool.append({"num": c_num, "service": svc, "country": cname, "ts": now})
 
-    if not svc:
-        return jsonify({"ok": False, "error": "Service required"}), 400
+                if otp:
+                    _recent_events.append({"ts": now, "service": svc, "country": cname, "num": c_num, "otp": otp})
+                    cutoff = now - ACTIVE_WINDOW_SEC
+                    _recent_events[:] = [ev for ev in _recent_events if ev["ts"] >= cutoff]
 
-    with _store_lock:
-        old = _assigned_store.get(uid)
-        excl = {it["clean"] for it in (old or {}).get("items", [])} if mode == "change" else set()
-        if mode == "release" and old:
-            unused = [it["clean"] for it in old.get("items", []) if not it.get("otp")]
-            push_numbers(old["service"], unused)
-            _assigned_store.pop(uid, None)
-            return jsonify({"ok": True, "released": len(unused), "items": []})
+                    if c_num in _assigned_numbers:
+                        _assigned_numbers[c_num]["otp"] = otp
+                        _assigned_numbers[c_num]["updated_at"] = now
+                    for items in _user_inbox.values():
+                        for it in items:
+                            if it["num"] == c_num and not it.get("otp"):
+                                it["otp"] = otp
 
-    picked = pop_numbers(svc, COUNT, country=country, prefix=prefix, exclude=excl)
-    if not picked:
-        return jsonify({"ok": False, "error": "No numbers left in stock"}), 404
+def _get_20m_countries(service: str) -> list:
+    now = time.time()
+    cutoff = now - ACTIVE_WINDOW_SEC
+    counts = {}
+    with _state_lock:
+        for ev in _recent_events:
+            if ev["ts"] >= cutoff and ev["service"].lower() == service.lower():
+                c = ev["country"]
+                counts[c] = counts.get(c, 0) + 1
+        for p in _panel_pool:
+            if p["service"].lower() == service.lower():
+                c = p["country"]
+                counts.setdefault(c, 0)
+    if not counts:
+        counts = {"Côte d'Ivoire": 0, "Bangladesh": 0, "Iraq": 0, "India": 0}
+    return sorted(
+        [{"country": k, "active_20m": v} for k, v in counts.items()],
+        key=lambda x: (-x["active_20m"], x["country"]),
+    )
 
-    items = [{"clean": c, "disp": fmt_disp(c), "otp": ""} for c in picked]
-    with _store_lock:
-        _assigned_store[uid] = {
-            "service": svc,
-            "country": country,
-            "prefix": prefix,
-            "items": items,
-            "ts": int(time.time()),
-        }
-    return jsonify({"ok": True, "service": svc, "country": country, "prefix": prefix, "items": items})
+def _pick_from_panel(service: str, country: str, prefix: str, count: int) -> list:
+    p_clean = clean_num(prefix)
+    picked = []
+    with _state_lock:
+        # 1) prefix মিললে আগে নেওয়া হবে
+        if p_clean:
+            remaining = []
+            for item in _panel_pool:
+                ok_svc = item["service"].lower() == service.lower()
+                ok_cntry = (not country) or (item["country"] == country)
+                if len(picked) < count and ok_svc and ok_cntry and item["num"].startswith(p_clean):
+                    picked.append(item)
+                else:
+                    remaining.append(item)
+            _panel_pool[:] = remaining
 
+        # 2) prefix না দিলে বা কম পড়লে ধারাবাহিকভাবে নেওয়া হবে
+        if len(picked) < count:
+            remaining = []
+            for item in _panel_pool:
+                ok_svc = item["service"].lower() == service.lower()
+                ok_cntry = (not country) or (item["country"] == country)
+                if len(picked) < count and ok_svc and ok_cntry:
+                    picked.append(item)
+                else:
+                    remaining.append(item)
+            _panel_pool[:] = remaining
+    return picked
 
-@app.get("/api/state")
-def api_state():
-    uid = str(request.args.get("uid") or "guest")
-    with _store_lock:
-        cur = _assigned_store.get(uid)
-        user_otps = [x for x in _otp_inbox if x["uid"] == uid][:30]
-        live = _live_traffic[:30]
-    return jsonify({"ok": True, "current": cur, "otps": user_otps, "live": live})
-
-
-@app.post("/api/admin/stock")
-def api_admin_stock():
-    body = request.get_json(force=True, silent=True) or {}
-    if int(body.get("admin_id") or 0) != ADMIN_ID:
-        return jsonify({"ok": False, "error": "Unauthorized"}), 403
-    svc = str(body.get("service") or "WhatsApp").strip()
-    raw_text = str(body.get("numbers") or "")
-    nums = [clean_num(x) for x in re.findall(r"\d{7,15}", raw_text)]
-    push_numbers(svc, nums)
-    return jsonify({"ok": True, "added": len(nums), "service": svc})
-
-
-HTML_PAGE = r"""<!doctype html>
-<html lang="en">
+MINI_APP_HTML = """<!doctype html>
+<html>
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
-<title>ZENEX Mini App</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ZENEX PANEL</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{
-  --bg:#0b101b; --card:#131b2e; --card2:#18223a; --text:#eef2ff; --muted:#94a3b8;
-  --accent:#3b82f6; --ok:#10b981; --border:rgba(255,255,255,.08);
-}
-[data-theme="light"]{
-  --bg:#f4f7fb; --card:#ffffff; --card2:#eef2f7; --text:#0f172a; --muted:#475569;
-  --border:rgba(15,23,42,.1);
-}
-*{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-body{margin:0;background:var(--bg);color:var(--text);padding-bottom:84px}
-header{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--border);padding:12px 14px;display:flex;justify-content:space-between;align-items:center}
-.brand{font-weight:800;letter-spacing:.5px;font-size:16px}
-.pill{background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:6px 10px;font-size:12px;cursor:pointer}
-.wrap{padding:14px;max-width:680px;margin:0 auto}
-.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px;margin-bottom:12px}
-.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
-.btn{background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:12px;padding:11px 12px;font-size:13px;font-weight:600;cursor:pointer;text-align:left}
-.btn.primary{background:var(--accent);border-color:transparent;color:#fff;text-align:center}
-.btn.ok{background:var(--ok);border-color:transparent;color:#fff;text-align:center}
-.num-row{display:flex;justify-content:space-between;align-items:center;background:var(--card2);border-radius:12px;padding:10px 12px;margin-bottom:8px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
-.muted{color:var(--muted);font-size:12px}
-.nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--border);display:grid;grid-template-columns:repeat(4,1fr);padding:8px 6px;z-index:20}
-.nav button{background:none;border:none;color:var(--muted);font-size:11px;font-weight:700;padding:6px;cursor:pointer;border-radius:10px}
-.nav button.active{color:var(--accent);background:var(--card2)}
-input,textarea{width:100%;background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:12px;padding:10px;margin-bottom:8px}
+  body{margin:0;font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:14px 14px 76px}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:12px;margin-bottom:10px}
+  .btn{width:100%;padding:11px;border:0;border-radius:10px;background:#238636;color:#fff;font-weight:600;margin-top:8px;cursor:pointer}
+  .chip{display:inline-block;padding:8px 12px;margin:4px;border-radius:10px;background:#21262d;border:1px solid #30363d;cursor:pointer}
+  .chip.active{border-color:#58a6ff;color:#58a6ff}
+  .muted{color:#8b949e;font-size:13px}
+  .otp-wait{color:#d29922;font-size:13px;margin-top:4px}
+  .otp-ok{color:#3fb950;font-weight:700;margin-top:4px}
+  input{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:9px;margin-top:6px}
+  .nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#161b22;border-top:1px solid #30363d}
+  .nav button{flex:1;padding:12px;background:none;border:0;color:#8b949e;font-weight:600}
+  .nav button.active{color:#58a6ff}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">⚡ ZENEX PANEL</div>
-  <div style="display:flex;gap:6px">
-    <button class="pill" onclick="toggleTheme()">Theme</button>
-    <button class="pill" onclick="refreshAll()">Sync</button>
-  </div>
-</header>
+  <h3>⚡ ZENEX PANEL</h3>
+  <div id="view-home"></div>
+  <div id="view-otp" style="display:none"></div>
+  <div id="view-live" style="display:none"></div>
+  <div id="view-profile" style="display:none"></div>
 
-<div class="wrap">
-  <div id="tab-home">
-    <div class="card">
-      <div class="muted">1. Select Service</div>
-      <div id="services-box" class="grid" style="margin-top:8px"></div>
-    </div>
-    <div class="card" id="countries-card" style="display:none">
-      <div class="muted">2. Select Country</div>
-      <div id="countries-box" class="grid" style="margin-top:8px"></div>
-    </div>
-    <div class="card" id="prefixes-card" style="display:none">
-      <div class="muted">3. Select Prefix</div>
-      <div id="prefixes-box" class="grid" style="margin-top:8px"></div>
-    </div>
-    <div class="card" id="current-card" style="display:none">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <strong id="cur-title">Assigned Numbers</strong>
-        <span class="muted" id="cur-meta"></span>
-      </div>
-      <div id="numbers-box"></div>
-      <div class="grid" style="margin-top:8px">
-        <button class="btn primary" onclick="assignAction('change')">🔄 Change</button>
-        <button class="btn" style="text-align:center" onclick="assignAction('release')">♻️ Release</button>
-      </div>
-    </div>
+  <div class="nav">
+    <button id="tab-home" class="active" onclick="showTab('home')">Home</button>
+    <button id="tab-otp" onclick="showTab('otp')">OTP</button>
+    <button id="tab-live" onclick="showTab('live')">Live</button>
+    <button id="tab-profile" onclick="showTab('profile')">Profile</button>
   </div>
-
-  <div id="tab-otp" style="display:none">
-    <div class="card">
-      <strong>OTP Inbox</strong>
-      <input id="otp-search" placeholder="Search number or OTP..." oninput="renderOtps()" style="margin-top:8px"/>
-      <div id="otp-box"></div>
-    </div>
-  </div>
-
-  <div id="tab-live" style="display:none">
-    <div class="card">
-      <strong>Live Traffic</strong>
-      <div id="live-box" style="margin-top:8px"></div>
-    </div>
-  </div>
-
-  <div id="tab-profile" style="display:none">
-    <div class="card">
-      <strong>Profile</strong>
-      <div class="muted" id="uid-label" style="margin-top:6px"></div>
-    </div>
-    <div class="card">
-      <strong>Admin Stock Push</strong>
-      <input id="adm-id" placeholder="Admin ID"/>
-      <input id="adm-svc" value="WhatsApp" placeholder="Service"/>
-      <textarea id="adm-nums" rows="4" placeholder="Paste numbers (one per line)"></textarea>
-      <button class="btn ok" onclick="pushStock()">Upload Stock</button>
-    </div>
-  </div>
-</div>
-
-<nav class="nav">
-  <button id="n-home" class="active" onclick="showTab('home')">Home</button>
-  <button id="n-otp" onclick="showTab('otp')">OTP</button>
-  <button id="n-live" onclick="showTab('live')">Live</button>
-  <button id="n-profile" onclick="showTab('profile')">Profile</button>
-</nav>
 
 <script>
-const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-if (tg) { tg.ready(); tg.expand(); }
-const UID = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) ? String(tg.initDataUnsafe.user.id) : "guest";
-document.getElementById("uid-label").textContent = "Telegram ID: " + UID;
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
+const uid = (tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || 0;
+let svc = 'WhatsApp', country = '', prefix = '';
 
-let CATALOG = [], SEL_SVC = "", SEL_COUNTRY = "", SEL_PREFIX = "__ALL__", OTP_LIST = [];
-
-function toggleTheme(){
-  const cur = document.documentElement.getAttribute("data-theme");
-  document.documentElement.setAttribute("data-theme", cur === "light" ? "" : "light");
-}
 function showTab(t){
-  for (const k of ["home","otp","live","profile"]){
-    document.getElementById("tab-"+k).style.display = (k===t) ? "" : "none";
-    document.getElementById("n-"+k).classList.toggle("active", k===t);
+  for(const k of ['home','otp','live','profile']){
+    document.getElementById('view-'+k).style.display = (k===t)?'block':'none';
+    document.getElementById('tab-'+k).classList.toggle('active', k===t);
   }
+  if(t==='home') renderHome();
+  if(t==='otp') loadInbox();
+  if(t==='live') loadLive();
+  if(t==='profile') loadProfile();
 }
-function copyText(v){
-  navigator.clipboard?.writeText(v).catch(()=>{});
-  if (tg && tg.showPopup) tg.showPopup({title:"Copied",message:v,buttons:[{type:"ok"}]});
+
+async function renderHome(){
+  const el = document.getElementById('view-home');
+  const services = ['WhatsApp','Facebook','Telegram','TikTok'];
+  el.innerHTML = `<div class="card">
+    <b>Service</b><br/>
+    ${services.map(s=>`<span class="chip ${svc===s?'active':''}" onclick="pickSvc('${s}')">${s}</span>`).join('')}
+    <div id="countries" style="margin-top:8px"></div>
+    <label class="muted" style="display:block;margin-top:8px">Prefix (optional — ফাঁকা রাখলে ধারাবাহিক)</label>
+    <input id="pfx_inp" placeholder="e.g. 225 or 880" value="${prefix}" oninput="prefix=this.value.trim()"/>
+    <button class="btn" onclick="getNumber()">Get Number</button>
+  </div>`;
+  loadCountries();
 }
-async function loadCatalog(){
-  const r = await fetch("/api/catalog");
-  const j = await r.json();
-  CATALOG = j.services || [];
-  const box = document.getElementById("services-box");
-  box.innerHTML = CATALOG.length ? "" : '<div class="muted">No stock yet. Upload in Profile.</div>';
-  for (const s of CATALOG){
-    const b = document.createElement("button");
-    b.className = "btn";
-    b.textContent = `${s.name} (${s.count})`;
-    b.onclick = () => pickService(s.name);
-    box.appendChild(b);
-  }
+
+function pickSvc(s){ svc = s; renderHome(); }
+
+async function loadCountries(){
+  const r = await fetch('/api/countries?service='+encodeURIComponent(svc));
+  const d = await r.json();
+  const box = document.getElementById('countries');
+  box.innerHTML = '<div class="muted">Active Countries (last 20m):</div>' +
+    d.countries.map(c=>`<span class="chip ${country===c.country?'active':''}" onclick="pickCountry('${c.country.replace(/'/g,"\\'")}')">${c.country}</span>`).join('');
 }
-function pickService(name){
-  SEL_SVC = name; SEL_COUNTRY = ""; SEL_PREFIX = "__ALL__";
-  const s = CATALOG.find(x => x.name === name);
-  const cCard = document.getElementById("countries-card");
-  const cBox = document.getElementById("countries-box");
-  cBox.innerHTML = "";
-  for (const c of (s?.countries || [])){
-    const b = document.createElement("button");
-    b.className = "btn";
-    b.textContent = `${c.flag} ${c.name} (${c.count})`;
-    b.onclick = () => pickCountry(c.name);
-    cBox.appendChild(b);
-  }
-  cCard.style.display = "";
-  document.getElementById("prefixes-card").style.display = "none";
-}
-function pickCountry(cname){
-  SEL_COUNTRY = cname;
-  const s = CATALOG.find(x => x.name === SEL_SVC);
-  const c = (s?.countries || []).find(x => x.name === cname);
-  const pCard = document.getElementById("prefixes-card");
-  const pBox = document.getElementById("prefixes-box");
-  pBox.innerHTML = "";
-  const allBtn = document.createElement("button");
-  allBtn.className = "btn";
-  allBtn.textContent = "🌐 All Prefixes";
-  allBtn.onclick = () => assignAction("get", "__ALL__");
-  pBox.appendChild(allBtn);
-  for (const p of (c?.prefixes || [])){
-    const b = document.createElement("button");
-    b.className = "btn";
-    b.textContent = `${p.prefix}x (${p.count})`;
-    b.onclick = () => assignAction("get", p.prefix);
-    pBox.appendChild(b);
-  }
-  pCard.style.display = "";
-}
-async function assignAction(mode, prefix){
-  if (prefix) SEL_PREFIX = prefix;
-  const r = await fetch("/api/assign", {
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({uid:UID, service:SEL_SVC, country:SEL_COUNTRY, prefix:SEL_PREFIX, mode})
+
+function pickCountry(c){ country = c; loadCountries(); }
+
+async function getNumber(){
+  const r = await fetch('/api/get-number',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({user_id: uid, service: svc, country: country, prefix: prefix})
   });
-  const j = await r.json();
-  if (!j.ok){ alert(j.error || "Failed"); return; }
-  await refreshAll();
+  const d = await r.json();
+  if(!d.ok){ alert(d.error || 'No number available'); return; }
+  showTab('otp');
 }
-function renderCurrent(cur){
-  const card = document.getElementById("current-card");
-  if (!cur || !cur.items || !cur.items.length){ card.style.display = "none"; return; }
-  card.style.display = "";
-  document.getElementById("cur-title").textContent = `${cur.service} · ${cur.country}`;
-  document.getElementById("cur-meta").textContent = cur.prefix && cur.prefix !== "__ALL__" ? `${cur.prefix}x` : "All";
-  const box = document.getElementById("numbers-box");
-  box.innerHTML = "";
-  for (const it of cur.items){
-    const row = document.createElement("div");
-    row.className = "num-row";
-    row.innerHTML = `<div><div class="mono">${it.disp}</div><div class="muted">${it.otp ? "OTP: " + it.otp : "Waiting for OTP..."}</div></div><button class="pill" onclick="copyText('${it.clean}')">Copy</button>`;
-    box.appendChild(row);
-  }
+
+async function loadInbox(){
+  const r = await fetch('/api/inbox?user_id='+uid);
+  const d = await r.json();
+  const el = document.getElementById('view-otp');
+  if(!d.items.length){ el.innerHTML = '<div class="card muted">No numbers yet.</div>'; return; }
+  el.innerHTML = d.items.map(it=>`
+    <div class="card">
+      <div><b>+${it.num}</b> <span class="muted">(${it.service} · ${it.country})</span></div>
+      ${it.otp ? `<div class="otp-ok">OTP: ${it.otp}</div>` : `<div class="otp-wait">Waiting Code...</div>`}
+    </div>`).join('');
 }
-function renderOtps(){
-  const q = (document.getElementById("otp-search").value || "").toLowerCase();
-  const box = document.getElementById("otp-box");
-  const list = OTP_LIST.filter(x => !q || x.number.includes(q) || x.otp.toLowerCase().includes(q));
-  box.innerHTML = list.length ? "" : '<div class="muted" style="margin-top:8px">No OTPs yet.</div>';
-  for (const x of list){
-    const row = document.createElement("div");
-    row.className = "num-row";
-    row.innerHTML = `<div><div class="mono">${x.disp}</div><div class="muted">${x.flag} ${x.service} · OTP: <b>${x.otp}</b></div></div><button class="pill" onclick="copyText('${x.otp}')">Copy OTP</button>`;
-    box.appendChild(row);
-  }
+
+async function loadLive(){
+  const r = await fetch('/api/live');
+  const d = await r.json();
+  const el = document.getElementById('view-live');
+  if(!d.items.length){ el.innerHTML = '<div class="card muted">No live OTP in last 20m.</div>'; return; }
+  el.innerHTML = d.items.map(it=>`<div class="card"><b>${it.country}</b> — ••••</div>`).join('');
 }
-function renderLive(list){
-  const box = document.getElementById("live-box");
-  box.innerHTML = list.length ? "" : '<div class="muted">No live traffic yet.</div>';
-  for (const x of list){
-    const row = document.createElement("div");
-    row.className = "num-row";
-    row.innerHTML = `<div>${x.flag} <b>${x.service}</b> · <span class="mono">${x.masked}</span></div><span class="muted">Live</span>`;
-    box.appendChild(row);
-  }
+
+async function loadProfile(){
+  const r = await fetch('/api/admin/check?user_id='+uid);
+  const d = await r.json();
+  const el = document.getElementById('view-profile');
+  el.innerHTML = `<div class="card">
+    <div>Telegram ID: <b>${uid}</b></div>
+    <div>Role: <b>${d.is_admin ? 'Admin (Env Verified)' : 'User'}</b></div>
+    <div class="muted" style="margin-top:6px">Number upload disabled. Numbers come strictly from panel feed.</div>
+  </div>`;
 }
-async function refreshAll(){
-  await loadCatalog();
-  const r = await fetch("/api/state?uid=" + encodeURIComponent(UID));
-  const j = await r.json();
-  renderCurrent(j.current);
-  OTP_LIST = j.otps || [];
-  renderOtps();
-  renderLive(j.live || []);
-}
-async function pushStock(){
-  const r = await fetch("/api/admin/stock", {
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({
-      admin_id: document.getElementById("adm-id").value,
-      service: document.getElementById("adm-svc").value,
-      numbers: document.getElementById("adm-nums").value
-    })
-  });
-  const j = await r.json();
-  alert(j.ok ? `Added ${j.added} numbers` : (j.error || "Error"));
-  refreshAll();
-}
-refreshAll();
-setInterval(refreshAll, 5000);
+
+renderHome();
+setInterval(()=>{
+  if(document.getElementById('view-otp').style.display==='block') loadInbox();
+  if(document.getElementById('view-live').style.display==='block') loadLive();
+}, 3000);
 </script>
 </body>
 </html>
 """
 
-
-@app.get("/")
+@app.route("/")
 def index():
-    return Response(HTML_PAGE, mimetype="text/html")
+    return Response(MINI_APP_HTML, mimetype="text/html")
 
+@app.route("/api/countries")
+def api_countries():
+    svc = (request.args.get("service") or "WhatsApp").strip()
+    return jsonify({"countries": _get_20m_countries(svc)})
+
+@app.route("/api/get-number", methods=["POST"])
+def api_get_number():
+    body = request.get_json(force=True, silent=True) or {}
+    uid = int(body.get("user_id") or 0)
+    svc = (body.get("service") or "WhatsApp").strip()
+    country = (body.get("country") or "").strip()
+    prefix = (body.get("prefix") or "").strip()
+
+    picked = _pick_from_panel(svc, country, prefix, COUNT)
+    if not picked:
+        return jsonify({"ok": False, "error": "Panel feed-এ এখনো নম্বর আসেনি"}), 404
+
+    now = time.time()
+    created = []
+    with _state_lock:
+        lst = _user_inbox.setdefault(uid, [])
+        for p in picked:
+            c = p["num"]
+            item = {"num": c, "service": svc, "country": p["country"], "otp": "", "prefix": prefix, "ts": now}
+            _assigned_numbers[c] = {"user_id": uid, "service": svc, "country": p["country"], "otp": "", "updated_at": now}
+            lst.insert(0, item)
+            created.append(item)
+    return jsonify({"ok": True, "items": created})
+
+@app.route("/api/inbox")
+def api_inbox():
+    uid = int(request.args.get("user_id") or 0)
+    with _state_lock:
+        items = list(_user_inbox.get(uid, []))
+    return jsonify({"items": items})
+
+@app.route("/api/live")
+def api_live():
+    cutoff = time.time() - ACTIVE_WINDOW_SEC
+    with _state_lock:
+        items = [{"country": ev["country"]} for ev in reversed(_recent_events) if ev["ts"] >= cutoff]
+    return jsonify({"items": items[:30]})
+
+@app.route("/api/admin/check")
+def api_admin_check():
+    uid = request.args.get("user_id")
+    return jsonify({"is_admin": is_admin_id(uid)})
+
+@app.route("/api/admin/stock", methods=["POST"])
+def api_admin_stock_disabled():
+    return jsonify({"ok": False, "error": "Manual number upload is disabled"}), 403
 
 @bot.message_handler(commands=["start"])
-def cmd_start(message):
+def handle_start(message):
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    if WEBAPP_URL.startswith("https://"):
-        kb.add(types.KeyboardButton("🚀 Open ZENEX Mini App", web_app=types.WebAppInfo(url=WEBAPP_URL)))
-    else:
-        kb.add(types.KeyboardButton("ℹ️ Set WEBAPP_URL first"))
-    bot.send_message(message.chat.id, "⚡ <b>ZENEX Mini App</b> ready!", reply_markup=kb)
+    kb.add(types.KeyboardButton("📲 Get Number", web_app=types.WebAppInfo(url=WEBAPP_URL)))
+    bot.send_message(message.chat.id, "⚡ ZENEX Mini App প্রস্তুত:", reply_markup=kb)
 
-
-def bot_loop():
+def _run_bot():
     while True:
         try:
             bot.infinity_polling(skip_pending=True, timeout=25, long_polling_timeout=20)
-        except Exception:
+        except Exception as e:
+            print(f"[POLL-RETRY] {e}")
             time.sleep(2)
 
-
 if __name__ == "__main__":
-    threading.Thread(target=poller_loop, daemon=True).start()
-    threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=_otp_poller_loop, daemon=True).start()
+    threading.Thread(target=_run_bot, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
